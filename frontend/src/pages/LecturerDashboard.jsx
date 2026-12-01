@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { collection, query, where, onSnapshot, doc, updateDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../AuthContext';
+import QrShareModal from '../components/QrShareModal';
 
 export default function LecturerDashboard() {
   const { currentUser, logout } = useAuth();
@@ -17,9 +18,10 @@ export default function LecturerDashboard() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'active' | 'completed'
 
-  // UI Dropdowns & Copy Feedback
+  // UI Dropdowns, Copy Feedback & QR Modal
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [copiedCode, setCopiedCode] = useState(null);
+  const [selectedLectureForQr, setSelectedLectureForQr] = useState(null);
 
   // US-09: Real-time listener for lecturer's lectures from Firestore
   useEffect(() => {
@@ -113,7 +115,6 @@ export default function LecturerDashboard() {
 
   // Dynamic Statistics computed from real Firestore docs
   const activeLecturesCount = lectures.filter((l) => l.status === 'active').length;
-  const totalStudentsCount = lectures.reduce((acc, l) => acc + (l.studentCount || 0), 0);
   const totalQuestionsCount = lectures.reduce((acc, l) => acc + (l.questionCount || 0), 0);
 
   const lecturerDisplayName =
@@ -801,7 +802,7 @@ export default function LecturerDashboard() {
                         </p>
                       )}
 
-                      {/* Join PIN Widget */}
+                      {/* Join PIN Widget + Show QR Button */}
                       <div
                         style={{
                           backgroundColor: '#F8FAFC',
@@ -832,25 +833,50 @@ export default function LecturerDashboard() {
                           </span>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={(e) => handleCopyCode(sessionPin, e)}
-                          style={{
-                            backgroundColor: copiedCode === sessionPin ? '#0D9488' : '#FFFFFF',
-                            color: copiedCode === sessionPin ? '#FFFFFF' : '#17324D',
-                            border: '1px solid #DCE4EC',
-                            borderRadius: '6px',
-                            padding: '6px 10px',
-                            fontSize: '0.74rem',
-                            fontWeight: 700,
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                          }}
-                        >
-                          {copiedCode === sessionPin ? 'Copied! ✓' : 'Copy PIN'}
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedLectureForQr(lec);
+                            }}
+                            style={{
+                              backgroundColor: '#E6FFFA',
+                              color: '#0D9488',
+                              border: '1px solid #99F6E4',
+                              borderRadius: '6px',
+                              padding: '6px 10px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            📱 Show QR
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => handleCopyCode(sessionPin, e)}
+                            style={{
+                              backgroundColor: copiedCode === sessionPin ? '#0D9488' : '#FFFFFF',
+                              color: copiedCode === sessionPin ? '#FFFFFF' : '#17324D',
+                              border: '1px solid #DCE4EC',
+                              borderRadius: '6px',
+                              padding: '6px 10px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            {copiedCode === sessionPin ? 'Copied! ✓' : 'Copy PIN'}
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -901,6 +927,15 @@ export default function LecturerDashboard() {
           )}
         </div>
       </main>
+
+      {/* T-20: QR Code Share Modal */}
+      <QrShareModal
+        isOpen={Boolean(selectedLectureForQr)}
+        onClose={() => setSelectedLectureForQr(null)}
+        lectureId={selectedLectureForQr?.id}
+        sessionCode={selectedLectureForQr?.sessionCode}
+        lectureTitle={selectedLectureForQr?.title}
+      />
     </div>
   );
 }

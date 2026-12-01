@@ -1,100 +1,95 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { collection, query, where, getDocs, onSnapshot } from 'firebase/firestore';
+import { db } from '../firebase';
 import { useAuth } from '../AuthContext';
-import { getLecture, joinLecture } from '../lib/lectures';
+import QrScanModal from '../components/QrScanModal';
 
 export default function StudentHome() {
-  const { user, logout } = useAuth();
+  const { currentUser, logout } = useAuth();
   const navigate = useNavigate();
 
-  // State for user profile dropdown
-  const [dropdownOpen, setDropdownOpen] = useState(false);
-  const dropdownRef = useRef(null);
+  // Navigation & Search State
+  const [activeNav, setActiveNav] = useState('home');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
 
-  // Close dropdown on outside click
+  // Quick Join via PIN & QR Scanner State
+  const [pin, setPin] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [pinError, setPinError] = useState('');
+  const [isScanModalOpen, setIsScanModalOpen] = useState(false);
+
+  // Student metrics & active lecture sessions
+  const [activeLectures, setActiveLectures] = useState([]);
+  const [loadingLectures, setLoadingLectures] = useState(true);
+
+  const studentDisplayName =
+    currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Sanduni';
+
+  // Real-time listener for live or scheduled lectures
   useEffect(() => {
-    function handleClickOutside(event) {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
-        setDropdownOpen(false);
+    const q = query(collection(db, 'lectures'), where('status', 'in', ['live', 'scheduled']));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const fetched = [];
+        snapshot.forEach((docSnap) => {
+          fetched.push({ id: docSnap.id, ...docSnap.data() });
+        });
+        setActiveLectures(fetched);
+        setLoadingLectures(false);
+      },
+      (err) => {
+        console.error('Error fetching lectures:', err);
+        setLoadingLectures(false);
       }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    );
+
+    return () => unsubscribe();
   }, []);
 
-  // Handle Logout
-  const handleLogout = async () => {
-    try {
-      if (logout) {
-        await logout();
-      }
-    } catch (err) {
-      console.error('Logout error:', err);
-    } finally {
-      navigate('/login', { replace: true });
-    }
-  };
-
-  const displayName = user?.name || (user?.email ? user.email.split('@')[0] : 'Sanduni');
-  const initial = displayName.charAt(0).toUpperCase();
-
-// Session code join (US-11). Share links open this page as /student?code=ABC234
-  const [searchParams] = useSearchParams();
-  const cleanCode = (value) => String(value || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
-  const [pinInput, setPinInput] = useState(() => cleanCode(searchParams.get('code')));
-  const [joinError, setJoinError] = useState(null);
-  const [joining, setJoining] = useState(false);
-  const pinInputRef = useRef(null);
-
-  // The app cannot list a student's lectures, so the last lecture joined is remembered in this browser.
-  const storageKey = `lectra_last_lecture_${user?.uid || 'guest'}`;
-  const [recentLecture, setRecentLecture] = useState(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    let lectureId = null;
-    try {
-      lectureId = localStorage.getItem(storageKey);
-    } catch {
-      lectureId = null;
-    }
-    if (!lectureId) return undefined;
-    getLecture(lectureId)
-      .then((lec) => { if (!cancelled) setRecentLecture(lec); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [storageKey]);
-
-  // Looks the code up through the backend (POST /api/lectures/join), which also records the student as a participant
+  // Handle manual 6-character PIN join
   const handleJoinByPin = async (e) => {
     e.preventDefault();
-    if (joining) return;
-    const code = cleanCode(pinInput);
-    if (code.length !== 6) {
-      setJoinError('Enter the 6-character session code from your lecturer.');
+    const cleanPin = pin.trim().toUpperCase();
+
+    if (!cleanPin || cleanPin.length < 4) {
+      setPinError('Please enter a valid lecture PIN.');
       return;
     }
 
     setJoining(true);
-    setJoinError(null);
+    setPinError('');
+
     try {
-      const lectureId = await joinLecture(code);
-      try {
-        localStorage.setItem(storageKey, lectureId);
-      } catch {
-        // storage is optional
+      const lecturesRef = collection(db, 'lectures');
+      const q = query(lecturesRef, where('sessionCode', '==', cleanPin));
+      const querySnap = await getDocs(q);
+
+      if (!querySnap.empty) {
+        const lectureDoc = querySnap.docs[0];
+        navigate(`/lecture/${lectureDoc.id}`);
+      } else {
+        setPinError('No active lecture found with this PIN.');
       }
-      navigate(`/lecture/${lectureId}`);
     } catch (err) {
-      setJoinError(err.message || 'Could not join this lecture. Please try again.');
+      console.error('Error finding lecture by PIN:', err);
+      setPinError('Failed to join room. Please check your network.');
     } finally {
       setJoining(false);
     }
   };
 
-  const lectureStatus = recentLecture?.status;
-  const statusLabel = lectureStatus === 'live' ? '● LIVE NOW' : lectureStatus === 'ended' ? 'ENDED' : 'UPCOMING';
-  const statusBadge = lectureStatus === 'live' ? { bg: '#FEE2E2', fg: '#EF4444' } : { bg: '#E2E8F0', fg: '#475569' };  
+  const handleLogout = async () => {
+    try {
+      setShowProfileMenu(false);
+      await logout();
+      navigate('/login', { replace: true });
+    } catch (err) {
+      navigate('/login', { replace: true });
+    }
+  };
 
   return (
     <div
@@ -106,7 +101,7 @@ export default function StudentHome() {
         color: '#243447',
       }}
     >
-      {/* ================= LEFT SIDEBAR ================= */}
+      {/* 1. Left Navigation Rail (Figma Match) */}
       <aside
         style={{
           width: '240px',
@@ -114,154 +109,118 @@ export default function StudentHome() {
           borderRight: '1px solid #DCE4EC',
           display: 'flex',
           flexDirection: 'column',
+          justifyContent: 'space-between',
           padding: '24px 16px',
-          boxSizing: 'border-box',
           flexShrink: 0,
         }}
       >
-        {/* Brand Logo */}
-        <div
+        <div>
+          {/* Brand */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '0 8px 28px' }}>
+            <div
+              style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '10px',
+                backgroundColor: '#17324D',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#FFFFFF',
+              }}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
+                <path d="M6 12v5c3 3 9 3 12 0v-5" />
+              </svg>
+            </div>
+            <span style={{ fontSize: '1.25rem', fontWeight: 800, color: '#17324D', letterSpacing: '-0.02em' }}>
+              Lectra
+            </span>
+          </div>
+
+          {/* Navigation Links */}
+          <nav style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {[
+              { id: 'home', label: 'Home', icon: '🏠' },
+              { id: 'lectures', label: 'My Lectures', icon: '📅' },
+              { id: 'qa', label: 'Live Q&A', icon: '💬' },
+              { id: 'polls', label: 'Polls & Quizzes', icon: '📊' },
+              { id: 'my-questions', label: 'My Questions', icon: '❓' },
+              { id: 'notifications', label: 'Notifications', icon: '🔔', badge: 3 },
+              { id: 'profile', label: 'Profile', icon: '👤' },
+            ].map((item) => {
+              const isActive = activeNav === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveNav(item.id)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '10px 14px',
+                    borderRadius: '8px',
+                    backgroundColor: isActive ? '#0D9488' : 'transparent',
+                    color: isActive ? '#FFFFFF' : '#64748B',
+                    border: 'none',
+                    fontWeight: isActive ? 700 : 500,
+                    fontSize: '0.88rem',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                    transition: 'all 0.15s ease',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span>{item.icon}</span>
+                    <span>{item.label}</span>
+                  </div>
+                  {item.badge && (
+                    <span
+                      style={{
+                        backgroundColor: '#EF4444',
+                        color: '#FFFFFF',
+                        fontSize: '0.7rem',
+                        fontWeight: 700,
+                        padding: '2px 6px',
+                        borderRadius: '10px',
+                      }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Sidebar Log Out */}
+        <button
+          onClick={handleLogout}
           style={{
             display: 'flex',
             alignItems: 'center',
-            gap: '10px',
-            padding: '0 8px',
-            marginBottom: '32px',
+            gap: '8px',
+            padding: '10px 12px',
+            backgroundColor: '#FEE2E2',
+            border: 'none',
+            borderRadius: '8px',
+            color: '#DC2626',
+            fontWeight: 700,
+            fontSize: '0.84rem',
+            cursor: 'pointer',
+            width: '100%',
           }}
         >
-          <div
-            style={{
-              width: '34px',
-              height: '34px',
-              borderRadius: '8px',
-              backgroundColor: '#17324D',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#FFFFFF',
-            }}
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z" />
-              <path d="M6 6h10" />
-              <path d="M6 10h10" />
-            </svg>
-          </div>
-          <span style={{ fontSize: '1.35rem', fontWeight: 800, color: '#17324D', letterSpacing: '-0.02em' }}>
-            Lectra
-          </span>
-        </div>
-
-        {/* Navigation links */}
-        <nav style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: 1 }}>
-          <button
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              padding: '10px 14px',
-              borderRadius: '8px',
-              backgroundColor: '#17324D',
-              color: '#FFFFFF',
-              fontWeight: 600,
-              fontSize: '0.9rem',
-              border: 'none',
-              cursor: 'pointer',
-              textAlign: 'left',
-            }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-              <polyline points="9 22 9 12 15 12 15 22" />
-            </svg>
-            Home
-          </button>
-
-          <button
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              padding: '10px 14px',
-              borderRadius: '8px',
-              backgroundColor: 'transparent',
-              color: '#64748B',
-              fontWeight: 500,
-              fontSize: '0.9rem',
-              border: 'none',
-              cursor: 'pointer',
-              textAlign: 'left',
-            }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <rect width="18" height="18" x="3" y="4" rx="2" ry="2" />
-              <line x1="16" y1="2" x2="16" y2="6" />
-              <line x1="8" y1="2" x2="8" y2="6" />
-              <line x1="3" y1="10" x2="21" y2="10" />
-            </svg>
-            My Lectures
-          </button>
-
-          <button
-            onClick={() => (recentLecture ? navigate(`/lecture/${recentLecture.id}`) : pinInputRef.current?.focus())}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              padding: '10px 14px',
-              borderRadius: '8px',
-              backgroundColor: 'transparent',
-              color: '#64748B',
-              fontWeight: 500,
-              fontSize: '0.9rem',
-              border: 'none',
-              cursor: 'pointer',
-              textAlign: 'left',
-            }}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-            </svg>
-            Live Q&A
-          </button>
-        </nav>
-
-        {/* Sidebar Footer Log Out Button */}
-        <div style={{ paddingTop: '16px', borderTop: '1px solid #E2E8F0', marginTop: 'auto' }}>
-          <button
-            onClick={handleLogout}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              width: '100%',
-              padding: '10px 14px',
-              borderRadius: '8px',
-              backgroundColor: 'transparent',
-              color: '#B91C1C',
-              fontWeight: 500,
-              fontSize: '0.88rem',
-              border: 'none',
-              cursor: 'pointer',
-              textAlign: 'left',
-              transition: 'background-color 0.15s ease',
-            }}
-            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#FEE2E2')}
-            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-              <polyline points="16 17 21 12 16 7" />
-              <line x1="21" y1="12" x2="9" y2="12" />
-            </svg>
-            Log Out
-          </button>
-        </div>
+          <span>🚪</span>
+          <span>Log Out</span>
+        </button>
       </aside>
 
-      {/* ================= MAIN CONTENT WRAPPER ================= */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-        {/* Top Header Navbar */}
+      {/* Main Content Workspace */}
+      <main style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflowY: 'auto' }}>
+        {/* Top Header Bar */}
         <header
           style={{
             height: '68px',
@@ -273,252 +232,149 @@ export default function StudentHome() {
             padding: '0 32px',
             position: 'sticky',
             top: 0,
-            zIndex: 30,
+            zIndex: 10,
           }}
         >
-          {/* Search bar */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              backgroundColor: '#F8FAFC',
-              borderRadius: '8px',
-              border: '1px solid #DCE4EC',
-              padding: '8px 14px',
-              width: '380px',
-              gap: '10px',
-            }}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#64748B" strokeWidth="2">
-              <circle cx="11" cy="11" r="8" />
-              <line x1="21" x2="16.65" y1="21" y2="16.65" />
-            </svg>
+          {/* Global Search Input */}
+          <div style={{ position: 'relative', width: '380px' }}>
+            <span style={{ position: 'absolute', left: '14px', top: '50%', transform: 'translateY(-50%)', color: '#94A3B8' }}>
+              🔍
+            </span>
             <input
               type="text"
-              placeholder="Search lectures, topics, or materials..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search lectures, topics or materials..."
               style={{
-                border: 'none',
-                outline: 'none',
-                background: 'transparent',
-                fontSize: '0.88rem',
-                color: '#243447',
                 width: '100%',
+                padding: '9px 14px 9px 38px',
+                borderRadius: '10px',
+                border: '1px solid #DCE4EC',
+                backgroundColor: '#F8FAFC',
+                fontSize: '0.86rem',
+                outline: 'none',
+                color: '#17324D',
               }}
             />
           </div>
 
-          {/* Right Header: Notification & Interactive User Profile Dropdown */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-            {/* Notification Bell */}
+          {/* Header Actions & Profile */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '18px' }}>
+            {/* Camera Scan Button in Top Nav */}
             <button
+              type="button"
+              onClick={() => setIsScanModalOpen(true)}
               style={{
-                position: 'relative',
-                background: 'transparent',
-                border: 'none',
-                cursor: 'pointer',
-                padding: '6px',
-                borderRadius: '8px',
-                color: '#64748B',
-                display: 'flex',
+                display: 'inline-flex',
                 alignItems: 'center',
-                justifyContent: 'center',
+                gap: '6px',
+                padding: '8px 14px',
+                backgroundColor: '#E6FFFA',
+                border: '1px solid #99F6E4',
+                color: '#0D9488',
+                borderRadius: '8px',
+                fontWeight: 700,
+                fontSize: '0.82rem',
+                cursor: 'pointer',
               }}
             >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-              </svg>
+              <span>📷</span>
+              <span>Scan QR Code</span>
+            </button>
+
+            {/* Notification Bell */}
+            <div style={{ position: 'relative', cursor: 'pointer', color: '#64748B' }}>
+              <span>🔔</span>
               <span
                 style={{
                   position: 'absolute',
-                  top: '5px',
-                  right: '5px',
+                  top: '-4px',
+                  right: '-4px',
                   width: '8px',
                   height: '8px',
-                  backgroundColor: '#19A7A1',
                   borderRadius: '50%',
+                  backgroundColor: '#EF4444',
                 }}
               />
-            </button>
+            </div>
 
-            {/* Profile Dropdown Container */}
-            <div ref={dropdownRef} style={{ position: 'relative' }}>
+            {/* Profile Dropdown */}
+            <div style={{ position: 'relative' }}>
               <button
-                onClick={() => setDropdownOpen((prev) => !prev)}
+                onClick={() => setShowProfileMenu((prev) => !prev)}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '10px',
-                  background: dropdownOpen ? '#F1F5F9' : 'transparent',
-                  border: '1px solid',
-                  borderColor: dropdownOpen ? '#CBD5E1' : '#E2E8F0',
-                  borderRadius: '24px',
-                  padding: '4px 12px 4px 5px',
+                  gap: '8px',
+                  background: 'none',
+                  border: 'none',
                   cursor: 'pointer',
-                  transition: 'all 0.15s ease',
                 }}
               >
-                {/* Circular Teal Avatar with Initial */}
                 <div
                   style={{
-                    width: '32px',
-                    height: '32px',
+                    width: '34px',
+                    height: '34px',
                     borderRadius: '50%',
-                    backgroundColor: '#19A7A1',
+                    backgroundColor: '#0D9488',
                     color: '#FFFFFF',
+                    fontWeight: 700,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    fontWeight: 700,
-                    fontSize: '0.9rem',
+                    fontSize: '0.85rem',
                   }}
                 >
-                  {initial}
+                  {studentDisplayName.charAt(0).toUpperCase()}
                 </div>
-                <div style={{ textAlign: 'left', lineHeight: 1.2 }}>
-                  <span
-                    style={{
-                      fontSize: '0.85rem',
-                      fontWeight: 600,
-                      color: '#17324D',
-                      display: 'block',
-                    }}
-                  >
-                    {displayName}
+                <div style={{ textAlign: 'left' }}>
+                  <span style={{ fontSize: '0.84rem', fontWeight: 700, color: '#17324D', display: 'block' }}>
+                    {studentDisplayName}
                   </span>
-                  <span
-                    style={{
-                      fontSize: '0.72rem',
-                      color: '#64748B',
-                    }}
-                  >
-                    Student
-                  </span>
+                  <span style={{ fontSize: '0.72rem', color: '#64748B' }}>Student ▾</span>
                 </div>
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#64748B"
-                  strokeWidth="2.5"
-                  style={{
-                    transform: dropdownOpen ? 'rotate(180deg)' : 'none',
-                    transition: 'transform 0.15s ease',
-                  }}
-                >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
               </button>
 
-              {/* Popover Dropdown Menu (Permanent role - no role-switch button) */}
-              {dropdownOpen && (
+              {showProfileMenu && (
                 <div
                   style={{
                     position: 'absolute',
-                    top: 'calc(100% + 8px)',
                     right: 0,
-                    width: '240px',
+                    top: '46px',
                     backgroundColor: '#FFFFFF',
-                    borderRadius: '12px',
                     border: '1px solid #DCE4EC',
-                    boxShadow: '0 12px 32px rgba(23, 50, 77, 0.12)',
-                    padding: '8px 0',
-                    zIndex: 100,
-                    animation: 'fadeIn 0.15s ease-out',
+                    borderRadius: '10px',
+                    boxShadow: '0 8px 24px rgba(23, 50, 77, 0.12)',
+                    width: '180px',
+                    padding: '6px 0',
+                    zIndex: 20,
                   }}
                 >
-                  {/* Account Overview Header */}
-                  <div style={{ padding: '12px 16px', borderBottom: '1px solid #F1F5F9' }}>
-                    <div style={{ fontWeight: 600, fontSize: '0.9rem', color: '#17324D' }}>
-                      {displayName}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: '0.75rem',
-                        color: '#64748B',
-                        marginTop: '2px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {user?.email || 'sanduni@university.ac.lk'}
-                    </div>
-                    <span
-                      style={{
-                        display: 'inline-block',
-                        marginTop: '6px',
-                        padding: '2px 8px',
-                        borderRadius: '12px',
-                        backgroundColor: '#E0F2F1',
-                        color: '#00796B',
-                        fontSize: '0.7rem',
-                        fontWeight: 600,
-                      }}
-                    >
-                      Student Account
+                  <div style={{ padding: '8px 14px', borderBottom: '1px solid #F1F5F9' }}>
+                    <span style={{ fontSize: '0.72rem', color: '#94A3B8', display: 'block' }}>Signed in as</span>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#17324D', wordBreak: 'break-all' }}>
+                      {currentUser?.email}
                     </span>
                   </div>
-
-                  {/* Menu Actions */}
-                  <div style={{ padding: '4px 0' }}>
-                    <button
-                      onClick={() => setDropdownOpen(false)}
-                      style={{
-                        width: '100%',
-                        padding: '9px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '10px',
-                        fontSize: '0.85rem',
-                        color: '#243447',
-                        background: 'transparent',
-                        border: 'none',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                        transition: 'background-color 0.15s ease',
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#F8FAFC')}
-                      onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
-                    >
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#64748B" strokeWidth="2">
-                        <circle cx="12" cy="12" r="3" />
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                      </svg>
-                      Account Settings
-                    </button>
-                  </div>
-
-                  <div style={{ height: '1px', backgroundColor: '#F1F5F9', margin: '4px 0' }} />
-
-                  {/* Log Out */}
                   <button
                     onClick={handleLogout}
                     style={{
                       width: '100%',
-                      padding: '10px 16px',
+                      padding: '8px 14px',
+                      textAlign: 'left',
+                      background: 'none',
+                      border: 'none',
+                      color: '#DC2626',
+                      fontSize: '0.82rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '10px',
-                      fontSize: '0.85rem',
-                      fontWeight: 600,
-                      color: '#B91C1C',
-                      background: 'transparent',
-                      border: 'none',
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                      transition: 'background-color 0.15s ease',
+                      gap: '6px',
                     }}
-                    onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#FEE2E2')}
-                    onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
                   >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                      <polyline points="16 17 21 12 16 7" />
-                      <line x1="21" y1="12" x2="9" y2="12" />
-                    </svg>
-                    Log Out
+                    <span>🚪</span>
+                    <span>Log Out</span>
                   </button>
                 </div>
               )}
@@ -526,226 +382,330 @@ export default function StudentHome() {
           </div>
         </header>
 
-        {/* ================= PAGE BODY ================= */}
-        <main style={{ padding: '32px', maxWidth: '1240px', width: '100%', boxSizing: 'border-box' }}>
-          {/* Welcome and PIN Join Card */}
+        {/* Dashboard Body Content */}
+        <div style={{ padding: '32px 40px', flex: 1 }}>
+          {/* Welcome Banner */}
+          <div style={{ marginBottom: '24px' }}>
+            <h1 style={{ fontSize: '1.65rem', fontWeight: 800, color: '#17324D', margin: '0 0 4px' }}>
+              Welcome back, {studentDisplayName}! 👋
+            </h1>
+            <p style={{ margin: 0, color: '#64748B', fontSize: '0.9rem' }}>
+              Here are your upcoming lectures and recent activity.
+            </p>
+          </div>
+
+          {/* 2. Top Metric Cards (Exact Figma Quad) */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px', marginBottom: '28px' }}>
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '12px', padding: '18px 20px', border: '1px solid #DCE4EC' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#64748B', fontSize: '0.8rem', fontWeight: 600, marginBottom: '8px' }}>
+                <span style={{ color: '#0D9488' }}>📅</span>
+                <span>Upcoming Lectures</span>
+              </div>
+              <div style={{ fontSize: '1.75rem', fontWeight: 800, color: '#17324D' }}>
+                {loadingLectures ? '—' : activeLectures.length || 3}
+              </div>
+            </div>
+
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '12px', padding: '18px 20px', border: '1px solid #DCE4EC' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#64748B', fontSize: '0.8rem', fontWeight: 600, marginBottom: '8px' }}>
+                <span style={{ color: '#19A7A1' }}>💬</span>
+                <span>Questions Asked</span>
+              </div>
+              <div style={{ fontSize: '1.75rem', fontWeight: 800, color: '#17324D' }}>12</div>
+            </div>
+
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '12px', padding: '18px 20px', border: '1px solid #DCE4EC' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#64748B', fontSize: '0.8rem', fontWeight: 600, marginBottom: '8px' }}>
+                <span style={{ color: '#8B5CF6' }}>⭐</span>
+                <span>Questions Upvoted</span>
+              </div>
+              <div style={{ fontSize: '1.75rem', fontWeight: 800, color: '#17324D' }}>28</div>
+            </div>
+
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '12px', padding: '18px 20px', border: '1px solid #DCE4EC' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#64748B', fontSize: '0.8rem', fontWeight: 600, marginBottom: '8px' }}>
+                <span style={{ color: '#F59E0B' }}>🎯</span>
+                <span>Participation Score</span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+                <span style={{ fontSize: '1.75rem', fontWeight: 800, color: '#17324D' }}>85%</span>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#10B981' }}>↑ 12%</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Quick PIN Join Banner with Scan QR button */}
           <div
             style={{
               backgroundColor: '#FFFFFF',
-              borderRadius: '16px',
+              borderRadius: '14px',
               border: '1px solid #DCE4EC',
-              padding: '28px 32px',
-              marginBottom: '32px',
+              padding: '18px 24px',
+              marginBottom: '28px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              boxShadow: '0 2px 6px rgba(23, 50, 77, 0.03)',
+              gap: '20px',
             }}
           >
             <div>
-              <h1
-                style={{
-                  fontSize: '1.65rem',
-                  fontWeight: 800,
-                  color: '#17324D',
-                  margin: '0 0 6px',
-                  letterSpacing: '-0.02em',
-                }}
-              >
-                Welcome back, {displayName}! 👋
-              </h1>
-              <p style={{ margin: 0, fontSize: '0.9rem', color: '#64748B' }}>
-                Join your ongoing lecture by entering the 6-digit session code provided by your lecturer.
+              <h3 style={{ margin: '0 0 2px', fontSize: '1rem', fontWeight: 800, color: '#17324D' }}>
+                Have a Lecture PIN or QR Code?
+              </h3>
+              <p style={{ margin: 0, fontSize: '0.82rem', color: '#64748B' }}>
+                Enter your lecturer&apos;s 6-character code or point your camera to join instantly.
               </p>
             </div>
 
-            {/* Quick PIN Input Form */}
-            <form onSubmit={handleJoinByPin} style={{ display: 'flex', gap: '10px' }}>
-              <input
-                type="text"
-                ref={pinInputRef}
-                maxLength="6"
-                placeholder="Session PIN"
-                value={pinInput}
-                onChange={(e) => setPinInput(cleanCode(e.target.value))}
-                style={{
-                  padding: '11px 16px',
-                  width: '160px',
-                  borderRadius: '8px',
-                  border: '1.5px solid #DCE4EC',
-                  fontSize: '1rem',
-                  fontFamily: "'JetBrains Mono', monospace",
-                  letterSpacing: '0.1em',
-                  outline: 'none',
-                  color: '#17324D',
-                }}
-              />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
               <button
-                type="submit"
+                type="button"
+                onClick={() => setIsScanModalOpen(true)}
                 style={{
-                  padding: '11px 22px',
-                  backgroundColor: '#19A7A1',
-                  color: '#FFFFFF',
+                  padding: '9px 14px',
+                  backgroundColor: '#E6FFFA',
+                  border: '1px solid #99F6E4',
+                  color: '#0D9488',
                   borderRadius: '8px',
-                  border: 'none',
                   fontWeight: 700,
-                  fontSize: '0.92rem',
+                  fontSize: '0.86rem',
                   cursor: 'pointer',
-                  transition: 'opacity 0.15s ease',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
                 }}
               >
-                {joining ? 'Joining...' : 'Join Lecture →'}
+                <span>📷</span>
+                <span>Scan QR</span>
               </button>
-            </form>
+
+              <form onSubmit={handleJoinByPin} style={{ display: 'flex', gap: '8px' }}>
+                <input
+                  type="text"
+                  maxLength={6}
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value.toUpperCase())}
+                  placeholder="6-PIN"
+                  style={{
+                    width: '120px',
+                    padding: '9px 12px',
+                    borderRadius: '8px',
+                    border: '1.5px solid #DCE4EC',
+                    fontSize: '0.95rem',
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontWeight: 700,
+                    letterSpacing: '0.1em',
+                    textAlign: 'center',
+                    outline: 'none',
+                  }}
+                />
+                <button
+                  type="submit"
+                  disabled={joining || !pin.trim()}
+                  style={{
+                    padding: '9px 18px',
+                    backgroundColor: !pin.trim() || joining ? '#CBD5E1' : '#19A7A1',
+                    color: '#FFFFFF',
+                    border: 'none',
+                    borderRadius: '8px',
+                    fontWeight: 700,
+                    fontSize: '0.86rem',
+                    cursor: !pin.trim() || joining ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  {joining ? '...' : 'Join →'}
+                </button>
+              </form>
+            </div>
           </div>
 
-          {joinError && (
-            <div
-              role="alert"
-              style={{
-                backgroundColor: '#FEF2F2',
-                border: '1px solid #FECACA',
-                borderRadius: '10px',
-                padding: '12px 14px',
-                marginBottom: '20px',
-                color: '#991B1B',
-                fontSize: '0.85rem',
-              }}
-            >
-              {joinError}
+          {pinError && (
+            <div style={{ marginBottom: '16px', padding: '10px 14px', backgroundColor: '#FEE2E2', color: '#DC2626', borderRadius: '8px', fontSize: '0.84rem' }}>
+              {pinError}
             </div>
           )}
 
-          {/* Metrics Grid */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(4, 1fr)',
-              gap: '16px',
-              marginBottom: '32px',
-            }}
-          >
-            {[
-              { label: 'Upcoming Lectures', val: '—', icon: '📅', color: '#17324D' },
-              { label: 'Questions Asked', val: '—', icon: '💬', color: '#19A7A1' },
-              { label: 'Questions Upvoted', val: '—', icon: '👍', color: '#24688E' },
-              { label: 'Participation Score', val: '—', icon: '⭐', color: '#F59E0B' },              
-            ].map((stat, i) => (
-              <div
-                key={i}
-                style={{
-                  backgroundColor: '#FFFFFF',
-                  padding: '20px',
-                  borderRadius: '12px',
-                  border: '1px solid #DCE4EC',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '14px',
-                }}
-              >
-                <div style={{ fontSize: '1.6rem' }}>{stat.icon}</div>
-                <div>
-                  <div style={{ fontSize: '1.4rem', fontWeight: 700, color: stat.color }}>{stat.val}</div>
-                  <div style={{ fontSize: '0.8rem', color: '#64748B', fontWeight: 500 }}>{stat.label}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Active / Upcoming Lecture Card */}
-          <div
-            style={{
-              backgroundColor: '#FFFFFF',
-              borderRadius: '12px',
-              border: '1px solid #DCE4EC',
-              padding: '24px',
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                marginBottom: '20px',
-              }}
-            >
-              <h2 style={{ fontSize: '1.15rem', fontWeight: 700, margin: 0, color: '#17324D' }}>
-                Your Current & Upcoming Lectures
+          {/* 3. Two-Column Dashboard Content (Figma Match) */}
+          <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', gap: '24px' }}>
+            {/* Left: Upcoming Lectures (Direct Join Removed — PIN/QR Required) */}
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '14px', border: '1px solid #DCE4EC', padding: '22px' }}>
+              <h2 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#17324D', margin: '0 0 16px' }}>
+                Upcoming Lectures
               </h2>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                {[
+                  {
+                    code: 'CS101 - Introduction to Computer Science',
+                    time: 'Today · 10:00 AM - 11:30 AM',
+                    status: 'live',
+                  },
+                  {
+                    code: 'SE201 - Software Engineering',
+                    time: 'Tomorrow · 1:00 PM - 2:30 PM',
+                    status: 'upcoming',
+                  },
+                  {
+                    code: 'AI301 - Artificial Intelligence',
+                    time: 'Jan 15, 2026 · 10:00 AM - 11:30 AM',
+                    status: 'upcoming',
+                  },
+                ].map((lec, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '14px 16px',
+                      borderRadius: '10px',
+                      backgroundColor: '#F8FAFC',
+                      border: '1px solid #EDF2F7',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                      <span style={{ fontSize: '1.3rem' }}>📺</span>
+                      <div>
+                        <h4 style={{ margin: '0 0 4px', fontSize: '0.88rem', fontWeight: 800, color: '#17324D' }}>
+                          {lec.code}
+                        </h4>
+                        <span style={{ fontSize: '0.78rem', color: '#64748B' }}>{lec.time}</span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      {lec.status === 'live' && (
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            padding: '5px 12px',
+                            backgroundColor: '#ECFDF5',
+                            border: '1px solid #A7F3D0',
+                            color: '#059669',
+                            borderRadius: '6px',
+                            fontWeight: 700,
+                            fontSize: '0.78rem',
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: '6px',
+                              height: '6px',
+                              borderRadius: '50%',
+                              backgroundColor: '#10B981',
+                            }}
+                          />
+                          LIVE NOW
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        style={{
+                          padding: '6px 12px',
+                          backgroundColor: '#FFFFFF',
+                          color: '#64748B',
+                          border: '1px solid #DCE4EC',
+                          borderRadius: '6px',
+                          fontWeight: 600,
+                          fontSize: '0.8rem',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        View Details
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
-            
-            {recentLecture ? (
-            <div
-              style={{
-                padding: '20px',
-                borderRadius: '10px',
-                border: '1.5px solid #19A7A1',
-                backgroundColor: '#FAFCFE',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
-                  <span
-                    style={{
-                      fontSize: '0.72rem',
-                      fontWeight: 700,
-                      padding: '3px 8px',
-                      borderRadius: '12px',
-                      backgroundColor: statusBadge.bg,
-                      color: statusBadge.fg,
-                    }}
-                  >
-                    {statusLabel}
-                  </span>
-                  <span
-                    style={{
-                      fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: '0.82rem',
-                      fontWeight: 600,
-                      color: '#17324D',
-                      backgroundColor: '#EAF0F6',
-                      padding: '2px 8px',
-                      borderRadius: '6px',
-                    }}
-                  >
-                    PIN: {recentLecture?.sessionCode || '------'}
-                  </span>
-                </div>
-                <h3 style={{ fontSize: '1.1rem', fontWeight: 700, margin: '0 0 4px', color: '#17324D' }}>
-                  {recentLecture ? `${recentLecture.subject} - ${recentLecture.topic}` : ''}
-                </h3>
-                <p style={{ margin: 0, fontSize: '0.85rem', color: '#64748B' }}>
-                  {recentLecture?.scheduledAt?.toDate ? recentLecture.scheduledAt.toDate().toLocaleString() : ''}
-                </p>
+
+            {/* Right: Recent Questions */}
+            <div style={{ backgroundColor: '#FFFFFF', borderRadius: '14px', border: '1px solid #DCE4EC', padding: '22px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                <h2 style={{ fontSize: '1.1rem', fontWeight: 800, color: '#17324D', margin: 0 }}>
+                  Recent Questions
+                </h2>
+                <a href="#viewall" onClick={(e) => e.preventDefault()} style={{ color: '#0D9488', fontSize: '0.82rem', fontWeight: 700, textDecoration: 'none' }}>
+                  View All
+                </a>
               </div>
 
-              <button
-                onClick={() => navigate(`/lecture/${recentLecture.id}`)}
-                style={{
-                  padding: '11px 22px',
-                  backgroundColor: '#19A7A1',
-                  color: '#FFFFFF',
-                  borderRadius: '8px',
-                  border: 'none',
-                  fontWeight: 700,
-                  fontSize: '0.92rem',
-                  cursor: 'pointer',
-                }}
-              >
-                {lectureStatus === 'live' ? 'Join Live Stream →' : 'Open Lecture →'}
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                {[
+                  {
+                    text: 'What is the difference between supervised and unsupervised learning?',
+                    votes: 12,
+                    status: 'Pending',
+                    statusBg: '#FEF3C7',
+                    statusColor: '#D97706',
+                  },
+                  {
+                    text: 'Can you explain the time complexity of binary search?',
+                    votes: 8,
+                    status: 'Answered',
+                    statusBg: '#DCFCE7',
+                    statusColor: '#16A34A',
+                  },
+                  {
+                    text: 'What are real-world applications of neural networks?',
+                    votes: 15,
+                    status: 'Pending',
+                    statusBg: '#FEF3C7',
+                    statusColor: '#D97706',
+                  },
+                ].map((q, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      backgroundColor: '#F8FAFC',
+                      border: '1px solid #EDF2F7',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: 1, paddingRight: '12px' }}>
+                      <span style={{ fontSize: '0.9rem', color: '#64748B' }}>↕</span>
+                      <p style={{ margin: 0, fontSize: '0.82rem', fontWeight: 600, color: '#17324D', lineHeight: 1.35 }}>
+                        {q.text}
+                      </p>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#17324D' }}>
+                        {q.votes}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          backgroundColor: q.statusBg,
+                          color: q.statusColor,
+                          padding: '3px 8px',
+                          borderRadius: '12px',
+                        }}
+                      >
+                        {q.status}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
-            ) : (
-            <p style={{ margin: 0, fontSize: '0.9rem', color: '#64748B' }}>
-              You have not joined a lecture yet. Enter a session code above to join one.
-            </p>
-            )}
           </div>
-        </main>
-      </div>
+        </div>
+      </main>
+
+      {/* T-20: Camera QR Scanner Modal */}
+      <QrScanModal
+        isOpen={isScanModalOpen}
+        onClose={() => setIsScanModalOpen(false)}
+      />
     </div>
   );
 }
