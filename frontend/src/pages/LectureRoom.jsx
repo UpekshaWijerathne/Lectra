@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   collection,
@@ -19,26 +19,26 @@ export default function LectureRoom() {
   const { currentUser, role, logout } = useAuth();
   const navigate = useNavigate();
 
-  // Lecture & Realtime State
+  // Lecture & realtime state
   const [lecture, setLecture] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [questionsError, setQuestionsError] = useState(null);
 
-  // Question Submission State (T-15 & T-18)
+  // Question submission state
   const [questionText, setQuestionText] = useState('');
-  const [isAnonymous, setIsAnonymous] = useState(false); // T-18: Anonymous Mode State
-  const [submitting, setSubmitting] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
   const [submitSuccess, setSubmitSuccess] = useState(false);
 
-  // Filter & UI State
-  const [activeTab, setActiveTab] = useState('qa'); // 'qa' | 'polls' | 'quiz'
-  const [sortBy, setSortBy] = useState('popular'); // 'popular' | 'newest'
-  const [showProfileMenu, setShowProfileMenu] = useState(false);
-
-  // Mock slide viewer state for interactive classroom display
+  // UI state
   const [currentSlide, setCurrentSlide] = useState(3);
-  const totalSlides = 5;
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [sortBy, setSortBy] = useState('popular'); // T-19: 'popular' | 'newest'
+
+  const isLecturer = role === 'lecturer' || role === 'admin';
+  const exitPath = isLecturer ? '/lecturer' : '/student';
 
   // Auto-eject if unauthenticated
   useEffect(() => {
@@ -47,7 +47,7 @@ export default function LectureRoom() {
     }
   }, [currentUser, navigate]);
 
-  // 1. Listen to Lecture Metadata
+  // 1. Listen to lecture metadata
   useEffect(() => {
     if (!lectureId) return;
 
@@ -72,7 +72,7 @@ export default function LectureRoom() {
     return () => unsubscribe();
   }, [lectureId]);
 
-  // 2. Real-time Listener for Questions Subcollection
+  // 2. Real-time listener for questions
   useEffect(() => {
     if (!lectureId) return;
 
@@ -87,98 +87,110 @@ export default function LectureRoom() {
           fetched.push({ id: docSnap.id, ...docSnap.data() });
         });
         setQuestions(fetched);
+        setQuestionsError(null);
       },
       (err) => {
         console.error('Error listening to questions:', err);
+        setQuestionsError('Could not load questions right now.');
       }
     );
 
     return () => unsubscribe();
   }, [lectureId]);
 
-  // 3. T-15 & T-18: Submit Question with Anonymous Mode Handling
-  const handleSubmitQuestion = async (e) => {
-    e.preventDefault();
-    if (!questionText.trim() || submitting) return;
+  // 3. T-19: sorting (popular = most upvotes, tie-break newest)
+  const sortedQuestions = useMemo(() => {
+    const getTime = (q) => {
+      if (!q?.createdAt) return 0;
+      if (typeof q.createdAt.toMillis === 'function') return q.createdAt.toMillis();
+      if (q.createdAt.seconds) return q.createdAt.seconds * 1000;
+      return 0;
+    };
 
-    setSubmitting(true);
-    setError(null);
+    const list = [...questions];
+
+    if (sortBy === 'popular') {
+      return list.sort((a, b) => {
+        const diff = (b.upvotes || 0) - (a.upvotes || 0);
+        return diff !== 0 ? diff : getTime(b) - getTime(a);
+      });
+    }
+    return list.sort((a, b) => getTime(b) - getTime(a));
+  }, [questions, sortBy]);
+
+  // 4. Submit question
+  const handleQuestionSubmit = async (e) => {
+    if (e) e.preventDefault();
+
+    const trimmedText = questionText.trim();
+    if (!trimmedText) {
+      setSubmitError('Please enter your question before submitting.');
+      return;
+    }
+
+    if (!lecture || isSubmitting) return;
+
+    if (lecture.status === 'ended') {
+      setSubmitError('This lecture has ended, so new questions are closed.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmitError(null);
 
     try {
-      const questionsRef = collection(db, 'lectures', lectureId, 'questions');
+      const authorName =
+        currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Student';
 
-      // T-18: Data masking contract
-      const authorDisplayName = isAnonymous
-        ? 'Anonymous Student'
-        : currentUser?.displayName || currentUser?.email?.split('@')[0] || 'Student';
-
-      await addDoc(questionsRef, {
-        text: questionText.trim(),
-        isAnonymous: Boolean(isAnonymous), // T-18 Flag
-        authorName: authorDisplayName,      // Masked if anonymous
-        authorUid: currentUser.uid,        // Maintained privately for validation/voting
+      await addDoc(collection(db, 'lectures', lecture.id, 'questions'), {
+        text: trimmedText,
+        isAnonymous: false,
+        authorName,
+        authorUid: currentUser.uid,
         authorRole: role || 'student',
         upvotes: 0,
         answered: false,
         createdAt: serverTimestamp(),
       });
 
-      // Increment aggregate question count on parent lecture doc
-      const lectureRef = doc(db, 'lectures', lectureId);
-      await updateDoc(lectureRef, {
+      // Count update is optional, so ignore failures
+      await updateDoc(doc(db, 'lectures', lecture.id), {
         questionCount: increment(1),
       }).catch(() => {});
 
-      // Reset form
       setQuestionText('');
       setSubmitSuccess(true);
       setTimeout(() => setSubmitSuccess(false), 2500);
     } catch (err) {
-      console.error('Failed to post question:', err);
-      setError('Could not submit question. Please check network and try again.');
+      console.error('Error submitting question:', err);
+      setSubmitError('Could not submit question. Please try again.');
     } finally {
-      setSubmitting(false);
+      setIsSubmitting(false);
     }
   };
 
-  // Quick Upvote Handler
-  const handleUpvote = async (qId, currentVotes, e) => {
-    e.stopPropagation();
-    try {
-      const qRef = doc(db, 'lectures', lectureId, 'questions', qId);
-      await updateDoc(qRef, {
-        upvotes: (currentVotes || 0) + 1,
-      });
-    } catch (err) {
-      console.error('Error upvoting:', err);
+  // Enter to submit, Shift+Enter for new line
+  const handleKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleQuestionSubmit(e);
     }
   };
 
-  // Safe Logout
+  // Safe logout
   const handleLogout = async () => {
     try {
       setShowProfileMenu(false);
       await logout();
-      navigate('/login', { replace: true });
-    } catch (err) {
+    } finally {
       navigate('/login', { replace: true });
     }
   };
 
-  // Sorting
-  const sortedQuestions = [...questions].sort((a, b) => {
-    if (sortBy === 'popular') {
-      return (b.upvotes || 0) - (a.upvotes || 0);
-    }
-    const timeA = a.createdAt?.seconds || 0;
-    const timeB = b.createdAt?.seconds || 0;
-    return timeB - timeA;
-  });
+  const lectureTitle = lecture?.topic || lecture?.title || 'Lecture';
+  const lectureCourseCode = lecture?.subject || lecture?.courseCode || '';
 
-  const lectureTitle = lecture?.topic || lecture?.title || 'CS101 - Introduction to Computer Science';
-  const lectureCourseCode = lecture?.subject || lecture?.courseCode || 'CS101';
-  const sessionPin = lecture?.sessionCode || '482910';
-
+  // Loading state
   if (loading) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#F4F7FA', fontFamily: "'Inter', sans-serif" }}>
@@ -191,10 +203,21 @@ export default function LectureRoom() {
     );
   }
 
+  const sortButtonStyle = (active) => ({
+    padding: '5px 10px',
+    borderRadius: '6px',
+    border: 'none',
+    fontSize: '0.74rem',
+    fontWeight: 700,
+    cursor: 'pointer',
+    backgroundColor: active ? '#17324D' : 'transparent',
+    color: active ? '#FFFFFF' : '#64748B',
+  });
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', backgroundColor: '#F4F7FA', fontFamily: "'Inter', sans-serif", color: '#243447', overflow: 'hidden' }}>
-      
-      {/* 1. Global Navigation Bar */}
+
+      {/* 1. Header */}
       <header
         style={{
           height: '64px',
@@ -209,10 +232,9 @@ export default function LectureRoom() {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          {/* Lectra Brand Icon */}
-          <Link to={role === 'lecturer' ? '/lecturer' : '/student'} style={{ textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <div style={{ width: '34px', height: '34px', borderRadius: '8px', backgroundColor: '#17324D', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#FFFFFF' }}>
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+          <Link to={exitPath} style={{ display: 'flex', alignItems: 'center', gap: '8px', textDecoration: 'none' }}>
+            <div style={{ width: '32px', height: '32px', borderRadius: '8px', backgroundColor: '#17324D', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#FFFFFF' }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
                 <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
                 <path d="M6 12v5c3 3 9 3 12 0v-5" />
               </svg>
@@ -222,10 +244,9 @@ export default function LectureRoom() {
 
           <span style={{ color: '#CBD5E1', fontSize: '1.2rem' }}>|</span>
 
-          {/* Current Lecture Title & Live Badge */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <span style={{ fontSize: '0.92rem', fontWeight: 700, color: '#17324D' }}>
-              {lectureCourseCode} — {lectureTitle}
+              {lectureCourseCode} {lectureCourseCode && '—'} {lectureTitle}
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', backgroundColor: '#FEE2E2', color: '#DC2626', fontSize: '0.7rem', fontWeight: 800, padding: '2px 8px', borderRadius: '12px' }}>
               <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: '#EF4444' }} />
@@ -234,82 +255,17 @@ export default function LectureRoom() {
           </div>
         </div>
 
-        {/* Header Right Status & Profile */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '18px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', color: '#64748B', fontWeight: 600 }}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-              <circle cx="9" cy="7" r="4" />
-              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-            </svg>
-            <span>{lecture?.studentCount || 120} students</span>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', color: '#64748B', fontWeight: 600 }}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="12" cy="12" r="10" />
-              <polyline points="12 6 12 12 16 14" />
-            </svg>
-            <span>00:45:12</span>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', backgroundColor: '#F1F5F9', padding: '4px 10px', borderRadius: '6px' }}>
-            <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B' }}>PIN</span>
-            <span style={{ fontFamily: "'JetBrains Mono', monospace", fontWeight: 800, color: '#17324D', fontSize: '0.88rem' }}>{sessionPin}</span>
-          </div>
-
-          {/* Leave Button */}
-          <Link
-            to={role === 'lecturer' ? '/lecturer' : '/student'}
-            style={{
-              padding: '7px 14px',
-              backgroundColor: '#FEE2E2',
-              border: '1px solid #FECACA',
-              color: '#DC2626',
-              borderRadius: '8px',
-              fontSize: '0.82rem',
-              fontWeight: 700,
-              textDecoration: 'none',
-            }}
-          >
-            Leave Room
-          </Link>
-
-          {/* Profile Dropdown */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <div style={{ position: 'relative' }}>
             <button
               onClick={() => setShowProfileMenu((prev) => !prev)}
-              style={{
-                width: '34px',
-                height: '34px',
-                borderRadius: '50%',
-                backgroundColor: '#17324D',
-                color: '#FFFFFF',
-                fontWeight: 700,
-                fontSize: '0.82rem',
-                border: 'none',
-                cursor: 'pointer',
-              }}
+              style={{ width: '34px', height: '34px', borderRadius: '50%', backgroundColor: '#17324D', color: '#FFFFFF', fontWeight: 700, fontSize: '0.82rem', border: 'none', cursor: 'pointer' }}
             >
               {(currentUser?.displayName || currentUser?.email || 'U').charAt(0).toUpperCase()}
             </button>
 
             {showProfileMenu && (
-              <div
-                style={{
-                  position: 'absolute',
-                  right: 0,
-                  top: '44px',
-                  backgroundColor: '#FFFFFF',
-                  border: '1px solid #DCE4EC',
-                  borderRadius: '10px',
-                  boxShadow: '0 8px 24px rgba(23, 50, 77, 0.12)',
-                  width: '180px',
-                  padding: '6px 0',
-                  zIndex: 40,
-                }}
-              >
+              <div style={{ position: 'absolute', right: 0, top: '44px', backgroundColor: '#FFFFFF', border: '1px solid #DCE4EC', borderRadius: '10px', boxShadow: '0 8px 24px rgba(23, 50, 77, 0.12)', width: '180px', padding: '6px 0', zIndex: 40 }}>
                 <div style={{ padding: '8px 14px', borderBottom: '1px solid #F1F5F9' }}>
                   <span style={{ fontSize: '0.72rem', color: '#94A3B8', display: 'block' }}>Signed in as</span>
                   <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#17324D', wordBreak: 'break-all' }}>{currentUser?.email}</span>
@@ -317,20 +273,7 @@ export default function LectureRoom() {
                 <button
                   type="button"
                   onClick={handleLogout}
-                  style={{
-                    width: '100%',
-                    padding: '8px 14px',
-                    textAlign: 'left',
-                    background: 'none',
-                    border: 'none',
-                    color: '#DC2626',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                  }}
+                  style={{ width: '100%', padding: '8px 14px', textAlign: 'left', background: 'none', border: 'none', color: '#DC2626', fontSize: '0.82rem', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px' }}
                 >
                   <span>🚪</span>
                   <span>Log Out</span>
@@ -341,22 +284,12 @@ export default function LectureRoom() {
         </div>
       </header>
 
-      {/* 2. Workspace Body: Left Presentation Canvas + Right Live Q&A Stream */}
+      {/* 2. Main workspace */}
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
-        
-        {/* Left Side: Interactive Lecture Presentation Pane */}
-        <section
-          style={{
-            flex: '1 1 65%',
-            display: 'flex',
-            backgroundColor: '#F8FAFC',
-            padding: '24px',
-            gap: '16px',
-            overflowY: 'auto',
-          }}
-        >
-          {/* Thumbnails Rail */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '56px', flexShrink: 0 }}>
+
+        {/* Left: slides */}
+        <div style={{ flex: 1, display: 'flex', padding: '20px', gap: '16px', minWidth: 0, overflowY: 'auto' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '52px', flexShrink: 0 }}>
             {[1, 2, 3, 4, 5].map((num) => (
               <button
                 key={num}
@@ -378,7 +311,6 @@ export default function LectureRoom() {
             ))}
           </div>
 
-          {/* Slide Stage */}
           <div
             style={{
               flex: 1,
@@ -393,64 +325,30 @@ export default function LectureRoom() {
             }}
           >
             <div>
-              <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#19A7A1', letterSpacing: '0.06em' }}>
+              <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#0D9488', letterSpacing: '0.05em' }}>
                 MODULE 4 • ALGORITHMS & DATA STRUCTURES
               </span>
-              <h2 style={{ fontSize: '1.85rem', fontWeight: 800, color: '#17324D', margin: '10px 0 20px', letterSpacing: '-0.02em' }}>
+              <h2 style={{ fontSize: '1.9rem', fontWeight: 800, color: '#17324D', margin: '8px 0 24px' }}>
                 Sorting Algorithms
               </h2>
-
-              <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 28px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '0.96rem' }}>
                 {[
-                  'What is sorting and why is stability critical in database queries?',
-                  'Comparison vs Non-comparison algorithms (Quicksort vs Radix Sort)',
-                  'Time & Space complexity analysis (Best, Average, Worst case)',
-                  'Cache-friendly memory patterns and in-place partitioning mechanics',
-                ].map((item, idx) => (
-                  <li key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.94rem', color: '#334155' }}>
-                    <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#19A7A1', flexShrink: 0 }} />
+                  'What is sorting?',
+                  'Types of sorting algorithms (Comparison vs Non-comparison)',
+                  'Time & Space complexity analysis (Best, Average, Worst)',
+                  'Real-world applications & cache-friendly implementations',
+                ].map((item) => (
+                  <li key={item} style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#19A7A1' }} />
                     {item}
                   </li>
                 ))}
               </ul>
             </div>
-
-            {/* Slide Complexity Visual Widget */}
-            <div
-              style={{
-                backgroundColor: '#F8FAFC',
-                border: '1px solid #E2E8F0',
-                borderRadius: '12px',
-                padding: '20px',
-                display: 'flex',
-                alignItems: 'flex-end',
-                justifyContent: 'space-between',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: '16px', height: '90px' }}>
-                {[
-                  { label: 'O(1)', height: '22px', color: '#10B981' },
-                  { label: 'O(log n)', height: '36px', color: '#0EA5E9' },
-                  { label: 'O(n)', height: '54px', color: '#24688E' },
-                  { label: 'O(n log n)', height: '70px', color: '#17324D' },
-                  { label: 'O(n²)', height: '86px', color: '#EF4444' },
-                ].map((bar, bIdx) => (
-                  <div key={bIdx} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-                    <div style={{ width: '28px', height: bar.height, backgroundColor: bar.color, borderRadius: '4px' }} />
-                    <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B' }}>{bar.label}</span>
-                  </div>
-                ))}
-              </div>
-
-              <div style={{ textAlign: 'right' }}>
-                <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#94A3B8', display: 'block' }}>COMPLEXITY BENCHMARK</span>
-                <span style={{ fontSize: '0.92rem', fontWeight: 800, color: '#17324D' }}>Comparative Graph</span>
-              </div>
-            </div>
           </div>
-        </section>
+        </div>
 
-        {/* Right Side: Live Interactive Q&A Feed (T-15, T-18) */}
+        {/* Right: question feed */}
         <aside
           style={{
             flex: '0 0 35%',
@@ -459,329 +357,162 @@ export default function LectureRoom() {
             borderLeft: '1px solid #DCE4EC',
             display: 'flex',
             flexDirection: 'column',
-            height: '100%',
+            flexShrink: 0,
           }}
         >
-          {/* Tabs: Live Q&A, Polls, Quiz */}
-          <div style={{ display: 'flex', borderBottom: '1px solid #DCE4EC', padding: '0 16px', flexShrink: 0 }}>
-            <button
-              onClick={() => setActiveTab('qa')}
-              style={{
-                padding: '14px 16px',
-                border: 'none',
-                background: 'none',
-                fontSize: '0.88rem',
-                fontWeight: 800,
-                color: activeTab === 'qa' ? '#17324D' : '#64748B',
-                borderBottom: activeTab === 'qa' ? '2.5px solid #19A7A1' : '2.5px solid transparent',
-                cursor: 'pointer',
-              }}
-            >
-              Live Q&A ({questions.length})
-            </button>
-
-            <button
-              onClick={() => setActiveTab('polls')}
-              style={{
-                padding: '14px 16px',
-                border: 'none',
-                background: 'none',
-                fontSize: '0.88rem',
-                fontWeight: 700,
-                color: activeTab === 'polls' ? '#17324D' : '#64748B',
-                borderBottom: activeTab === 'polls' ? '2.5px solid #19A7A1' : '2.5px solid transparent',
-                cursor: 'pointer',
-              }}
-            >
-              Polls (1)
-            </button>
-
-            <button
-              onClick={() => setActiveTab('quiz')}
-              style={{
-                padding: '14px 16px',
-                border: 'none',
-                background: 'none',
-                fontSize: '0.88rem',
-                fontWeight: 700,
-                color: activeTab === 'quiz' ? '#17324D' : '#64748B',
-                borderBottom: activeTab === 'quiz' ? '2.5px solid #19A7A1' : '2.5px solid transparent',
-                cursor: 'pointer',
-              }}
-            >
-              Quiz (0)
-            </button>
-          </div>
-
-          {/* Subheader & Sort Selector */}
+          {/* Sidebar header with sort toggle (T-19) */}
           <div
             style={{
-              padding: '12px 18px',
+              padding: '12px 20px',
+              borderBottom: '1px solid #E2E8F0',
+              backgroundColor: '#F8FAFC',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              backgroundColor: '#F8FAFC',
-              borderBottom: '1px solid #E2E8F0',
               flexShrink: 0,
             }}
           >
-            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#64748B' }}>
-              QUESTIONS STREAM
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <h3 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 800, color: '#17324D' }}>Live Questions</h3>
+              <span style={{ backgroundColor: '#E2E8F0', color: '#475569', fontSize: '0.74rem', fontWeight: 700, padding: '2px 8px', borderRadius: '10px' }}>
+                {questions.length} total
+              </span>
+            </div>
 
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              style={{
-                padding: '4px 8px',
-                borderRadius: '6px',
-                border: '1px solid #DCE4EC',
-                fontSize: '0.75rem',
-                fontWeight: 700,
-                color: '#17324D',
-                backgroundColor: '#FFFFFF',
-                cursor: 'pointer',
-              }}
-            >
-              <option value="popular">Most Upvoted</option>
-              <option value="newest">Newest First</option>
-            </select>
+            <div style={{ display: 'inline-flex', backgroundColor: '#EDF2F7', padding: '3px', borderRadius: '8px', border: '1px solid #DCE4EC', gap: '2px' }}>
+              <button type="button" onClick={() => setSortBy('popular')} style={sortButtonStyle(sortBy === 'popular')}>
+                🔥 Popular
+              </button>
+              <button type="button" onClick={() => setSortBy('newest')} style={sortButtonStyle(sortBy === 'newest')}>
+                ⏱️ Newest
+              </button>
+            </div>
           </div>
 
-          {/* Questions Scrollable Stream */}
+          {/* Questions list */}
           <div style={{ flex: 1, overflowY: 'auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {questionsError && (
+              <div style={{ backgroundColor: '#FEE2E2', border: '1px solid #FECACA', color: '#B91C1C', fontSize: '0.76rem', padding: '6px 10px', borderRadius: '6px' }}>
+                {questionsError}
+              </div>
+            )}
+
             {sortedQuestions.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '40px 16px', color: '#94A3B8' }}>
                 <div style={{ fontSize: '2rem', marginBottom: '8px' }}>💬</div>
                 <h4 style={{ margin: '0 0 6px', color: '#17324D', fontSize: '0.95rem', fontWeight: 800 }}>No questions asked yet</h4>
-                <p style={{ margin: 0, fontSize: '0.82rem', color: '#64748B' }}>
-                  Be the first to ask! Toggle <b>Anonymous Mode</b> below if you prefer to hide your name.
-                </p>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#64748B' }}>Be the first to ask!</p>
               </div>
             ) : (
-              sortedQuestions.map((qItem) => {
-                const isAnon = qItem.isAnonymous;
-                return (
-                  <div
-                    key={qItem.id}
-                    style={{
-                      backgroundColor: '#FFFFFF',
-                      border: '1px solid #E2E8F0',
-                      borderRadius: '12px',
-                      padding: '14px',
-                      display: 'flex',
-                      gap: '12px',
-                      boxShadow: '0 2px 8px rgba(23, 50, 77, 0.03)',
-                      transition: 'border-color 0.15s ease',
-                    }}
-                  >
-                    {/* Upvote Pill Button */}
-                    <button
-                      type="button"
-                      onClick={(e) => handleUpvote(qItem.id, qItem.upvotes, e)}
-                      style={{
-                        width: '42px',
-                        height: '56px',
-                        backgroundColor: '#F1F5F9',
-                        border: '1px solid #E2E8F0',
-                        borderRadius: '8px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        cursor: 'pointer',
-                        flexShrink: 0,
-                        gap: '2px',
-                        transition: 'background-color 0.15s ease',
-                      }}
-                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#E0F2FE')}
-                      onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = '#F1F5F9')}
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0369A1" strokeWidth="2.5">
-                        <path d="m18 15-6-6-6 6" />
-                      </svg>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 800, color: '#17324D' }}>
-                        {qItem.upvotes || 0}
-                      </span>
-                    </button>
-
-                    {/* Question Content */}
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <p style={{ margin: '0 0 8px', fontSize: '0.88rem', fontWeight: 600, color: '#17324D', lineHeight: 1.45 }}>
-                        {qItem.text}
-                      </p>
-
-                      {/* Meta Information with T-18 Anonymous Indicator */}
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.74rem' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          {isAnon ? (
-                            // T-18: Anonymous Badge Indicator
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '4px',
-                                backgroundColor: '#F1F5F9',
-                                color: '#475569',
-                                padding: '2px 8px',
-                                borderRadius: '12px',
-                                fontWeight: 700,
-                                fontSize: '0.72rem',
-                              }}
-                            >
-                              <span>🎭</span>
-                              <span>Anonymous</span>
-                            </span>
-                          ) : (
-                            <span style={{ fontWeight: 700, color: '#24688E' }}>
-                              {qItem.authorName || 'Student'}
-                            </span>
-                          )}
-
-                          <span style={{ color: '#CBD5E1' }}>•</span>
-                          <span style={{ color: '#94A3B8' }}>Just now</span>
-                        </div>
-
-                        {qItem.answered && (
-                          <span style={{ color: '#0D9488', backgroundColor: '#E6FFFA', padding: '2px 6px', borderRadius: '4px', fontWeight: 700, fontSize: '0.7rem' }}>
-                            Answered ✓
-                          </span>
-                        )}
-                      </div>
-                    </div>
+              sortedQuestions.map((q) => (
+                <div
+                  key={q.id}
+                  style={{
+                    backgroundColor: '#FFFFFF',
+                    borderRadius: '10px',
+                    border: '1px solid #E2E8F0',
+                    padding: '14px',
+                    boxShadow: '0 2px 4px rgba(23, 50, 77, 0.02)',
+                  }}
+                >
+                  <p style={{ margin: '0 0 8px', fontSize: '0.86rem', fontWeight: 600, color: '#17324D', lineHeight: 1.42, wordBreak: 'break-word' }}>
+                    {q.text}
+                  </p>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.74rem', color: '#94A3B8' }}>
+                    <span style={{ fontWeight: 600, color: '#0369A1' }}>
+                      {q.isAnonymous ? '🎭 Anonymous' : q.authorName || 'Student'}
+                    </span>
+                    <span>
+                      {(q.upvotes || 0) > 0 && <span style={{ marginRight: '10px' }}>▲ {q.upvotes}</span>}
+                      {q.status === 'answered' || q.answered ? '✓ Answered' : 'Pending'}
+                    </span>
                   </div>
-                );
-              })
+                </div>
+              ))
             )}
           </div>
 
-          {/* 3. T-15 & T-18: Bottom Interactive Ask Box */}
-          <div
-            style={{
-              padding: '16px',
-              borderTop: '1px solid #DCE4EC',
-              backgroundColor: '#FFFFFF',
-              boxShadow: '0 -4px 16px rgba(23, 50, 77, 0.04)',
-              flexShrink: 0,
-            }}
-          >
-            {/* Feedback Notifications */}
-            {submitSuccess && (
-              <div style={{ marginBottom: '8px', padding: '6px 12px', backgroundColor: '#ECFDF5', color: '#065F46', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700 }}>
-                Question submitted to the lecture stream! ✓
-              </div>
-            )}
-            {error && (
-              <div style={{ marginBottom: '8px', padding: '6px 12px', backgroundColor: '#FEE2E2', color: '#B91C1C', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 600 }}>
-                {error}
-              </div>
-            )}
+          {/* Composer (students only) */}
+          {!isLecturer && (
+            <div
+              style={{
+                padding: '16px',
+                borderTop: '1px solid #DCE4EC',
+                backgroundColor: '#FFFFFF',
+                boxShadow: '0 -3px 12px rgba(23, 50, 77, 0.03)',
+                flexShrink: 0,
+              }}
+            >
+              {submitSuccess && (
+                <div style={{ marginBottom: '8px', padding: '6px 12px', backgroundColor: '#ECFDF5', color: '#065F46', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 700 }}>
+                  Question submitted! ✓
+                </div>
+              )}
+              {submitError && (
+                <div style={{ backgroundColor: '#FEE2E2', border: '1px solid #FECACA', color: '#B91C1C', fontSize: '0.76rem', padding: '6px 10px', borderRadius: '6px', marginBottom: '8px' }}>
+                  {submitError}
+                </div>
+              )}
+              {error && (
+                <div style={{ marginBottom: '8px', padding: '6px 12px', backgroundColor: '#FEE2E2', color: '#B91C1C', borderRadius: '6px', fontSize: '0.75rem', fontWeight: 600 }}>
+                  {error}
+                </div>
+              )}
 
-            <form onSubmit={handleSubmitQuestion}>
-              <div style={{ position: 'relative' }}>
+              <form onSubmit={handleQuestionSubmit}>
                 <textarea
-                  rows="2"
+                  rows={2}
                   value={questionText}
-                  onChange={(e) => setQuestionText(e.target.value)}
-                  placeholder={
-                    isAnonymous
-                      ? 'Ask anonymously (your identity will be concealed)...'
-                      : 'Ask a question during this lecture...'
-                  }
+                  onChange={(e) => {
+                    setQuestionText(e.target.value);
+                    if (submitError) setSubmitError(null);
+                  }}
+                  onKeyDown={handleKeyDown}
+                  placeholder="Ask a question in this lecture..."
                   style={{
                     width: '100%',
-                    boxSizing: 'border-box',
-                    padding: '10px 14px',
+                    padding: '10px 12px',
                     borderRadius: '10px',
-                    border: '1.5px solid #DCE4EC',
+                    border: '1px solid #DCE4EC',
+                    backgroundColor: '#FFFFFF',
                     fontSize: '0.86rem',
                     color: '#17324D',
                     outline: 'none',
+                    boxSizing: 'border-box',
                     resize: 'none',
                     fontFamily: 'inherit',
-                    backgroundColor: isAnonymous ? '#F8FAFC' : '#FFFFFF',
+                    lineHeight: 1.4,
                   }}
                 />
-              </div>
 
-              {/* T-18 Controls: Anonymous Mode Toggle & Submit Button */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '10px' }}>
-                
-                {/* T-18: Toggle Anonymous Mode Button */}
-                <label
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    cursor: 'pointer',
-                    userSelect: 'none',
-                    padding: '4px 8px',
-                    borderRadius: '6px',
-                    backgroundColor: isAnonymous ? '#F1F5F9' : 'transparent',
-                    transition: 'background-color 0.15s ease',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isAnonymous}
-                    onChange={(e) => setIsAnonymous(e.target.checked)}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '10px' }}>
+                  <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>
+                    <strong>Enter ↵</strong> to send • <strong>Shift + Enter</strong> new line
+                  </span>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !questionText.trim()}
                     style={{
-                      cursor: 'pointer',
-                      accentColor: '#17324D',
-                      width: '15px',
-                      height: '15px',
+                      padding: '8px 18px',
+                      backgroundColor: !questionText.trim() || isSubmitting ? '#CBD5E1' : '#19A7A1',
+                      color: '#FFFFFF',
+                      border: 'none',
+                      borderRadius: '8px',
+                      fontWeight: 700,
+                      fontSize: '0.82rem',
+                      cursor: !questionText.trim() || isSubmitting ? 'not-allowed' : 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '6px',
                     }}
-                  />
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <span style={{ fontSize: '0.84rem' }}>{isAnonymous ? '🎭' : '👤'}</span>
-                    <span
-                      style={{
-                        fontSize: '0.78rem',
-                        fontWeight: 700,
-                        color: isAnonymous ? '#17324D' : '#64748B',
-                      }}
-                    >
-                      Ask Anonymously
-                    </span>
-                  </div>
-                </label>
-
-                {/* Submit Action */}
-                <button
-                  type="submit"
-                  disabled={submitting || !questionText.trim()}
-                  style={{
-                    padding: '8px 18px',
-                    backgroundColor: !questionText.trim() || submitting ? '#CBD5E1' : '#19A7A1',
-                    color: '#FFFFFF',
-                    border: 'none',
-                    borderRadius: '8px',
-                    fontWeight: 700,
-                    fontSize: '0.82rem',
-                    cursor: !questionText.trim() || submitting ? 'not-allowed' : 'pointer',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    boxShadow: !questionText.trim() || submitting ? 'none' : '0 2px 8px rgba(25, 167, 161, 0.25)',
-                  }}
-                >
-                  <span>{submitting ? 'Posting...' : 'Ask Question'}</span>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                    <line x1="22" y1="2" x2="11" y2="13" />
-                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                  </svg>
-                </button>
-              </div>
-
-              {/* T-18 Privacy Notice Helper */}
-              {isAnonymous && (
-                <div style={{ marginTop: '6px', fontSize: '0.7rem', color: '#64748B', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span>🔒</span>
-                  <span>Your name and student email will not be shown to lecturers or peers.</span>
+                  >
+                    <span>{isSubmitting ? 'Posting...' : 'Ask Question'}</span>
+                  </button>
                 </div>
-              )}
-            </form>
-          </div>
+              </form>
+            </div>
+          )}
         </aside>
       </div>
     </div>
