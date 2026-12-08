@@ -1,6 +1,14 @@
+
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  connectAuthEmulator
+} from 'firebase/auth';
+import {
+  getFirestore,
+  connectFirestoreEmulator
+} from 'firebase/firestore';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -11,10 +19,29 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
-export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
+export const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.projectId
+);
 
-const app = initializeApp(isFirebaseConfigured ? firebaseConfig : { apiKey: 'missing', projectId: 'missing' });
+const app = initializeApp(
+  isFirebaseConfigured
+    ? firebaseConfig
+    : { apiKey: 'missing', projectId: 'missing' }
+);
 
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 export const googleProvider = new GoogleAuthProvider();
+
+const useEmulators =
+  import.meta.env.VITE_USE_FIREBASE_EMULATORS === 'true';
+
+if (useEmulators) {
+  connectAuthEmulator(
+    auth,
+    'http://127.0.0.1:9099',
+    { disableWarnings: true }
+  );
+
+  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+}

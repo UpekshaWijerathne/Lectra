@@ -1,0 +1,16 @@
+
+node_modules
+**/node_modules
+.git
+.env
+.env.*
+serviceAccountKey.json
+firebase-debug.log
+firestore-debug.log
+.firebase
+frontend
+tests
+firestore.rules
+firestore.rules.test.mjs
+firestore.indexes.json
+firebase.json
