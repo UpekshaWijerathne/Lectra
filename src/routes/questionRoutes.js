@@ -159,8 +159,9 @@ router.get(
 
       // Get all questions belonging to this lecture.
       const questionsQuery = db
-        .collection("questions")
-        .where("lectureId", "==", lectureId);
+        .collection("lectures")
+        .doc(lectureId)
+        .collection("questions");
 
       let isInitialSnapshot = true;
 
@@ -241,135 +242,121 @@ router.get(
   }
 );
 
-// POST /api/questions/:questionId/upvote
-// A student can upvote a question only once.
-router.post("/:questionId/upvote", verifyToken, async (req, res) => {
-  try {
-    const { questionId } = req.params;
-    const uid = req.user.uid;
+// POST /api/questions/lectures/:lectureId/questions/:questionId/upvote
+// A joined student can upvote a question only once.
+router.post(
+  "/lectures/:lectureId/questions/:questionId/upvote",
+  verifyToken,
+  async (req, res) => {
+    try {
+      const { lectureId, questionId } = req.params;
+      const uid = req.user.uid;
 
-    // Verify that the user is a student.
-    const userSnapshot = await db.collection("users").doc(uid).get();
+      // Verify that the caller is a student.
+      const userSnapshot = await db.collection("users").doc(uid).get();
 
-    if (!userSnapshot.exists || userSnapshot.data().role !== "student") {
-      return res.status(403).json({
-        success: false,
-        message: "Only students can upvote questions.",
-      });
-    }
-
-    const questionRef = db.collection("questions").doc(questionId);
-    const questionSnapshot = await questionRef.get();
-
-    if (!questionSnapshot.exists) {
-      return res.status(404).json({
-        success: false,
-        message: "Question not found.",
-      });
-    }
-
-    const lectureId = questionSnapshot.data().lectureId;
-
-    const participantRef = db
-      .collection("lectures")
-      .doc(lectureId)
-      .collection("participants")
-      .doc(uid);
-
-    // Each student's vote is stored under their UID.
-    const voteRef = questionRef.collection("votes").doc(uid);
-
-    // Atomically check the vote and update the question count.
-    const result = await db.runTransaction(async (transaction) => {
-      const [currentQuestion, existingVote, participant] =
-        await Promise.all([
-          transaction.get(questionRef),
-          transaction.get(voteRef),
-          transaction.get(participantRef),
-        ]);
-
-      if (!currentQuestion.exists) {
-        return { error: "QUESTION_NOT_FOUND" };
+      if (!userSnapshot.exists || userSnapshot.data().role !== "student") {
+        return res.status(403).json({
+          success: false,
+          message: "Only students can upvote questions.",
+        });
       }
 
-      if (!participant.exists) {
-        return { error: "NOT_A_PARTICIPANT" };
-      }
+      const lectureRef = db.collection("lectures").doc(lectureId);
+      const questionRef = lectureRef.collection("questions").doc(questionId);
+      const participantRef = lectureRef.collection("participants").doc(uid);
+      const voteRef = questionRef.collection("votes").doc(uid);
 
-      if (existingVote.exists) {
-        return {
-          error: "ALREADY_VOTED",
-          voteCount: currentQuestion.data().voteCount || 0,
+      // Atomically validate membership, prevent duplicate votes, and update
+      // the field used by the frontend (upvotes).
+      const result = await db.runTransaction(async (transaction) => {
+        const [lecture, question, participant, existingVote] =
+          await Promise.all([
+            transaction.get(lectureRef),
+            transaction.get(questionRef),
+            transaction.get(participantRef),
+            transaction.get(voteRef),
+          ]);
+
+        if (!lecture.exists || !question.exists) {
+          return { error: "QUESTION_NOT_FOUND" };
+        }
+
+        if (!participant.exists) {
+          return { error: "NOT_A_PARTICIPANT" };
+        }
+
+        if (existingVote.exists) {
+          const currentData = question.data();
+          const currentUpvotes = Number.isInteger(currentData.upvotes)
+            ? currentData.upvotes
+            : Number.isInteger(currentData.voteCount)
+              ? currentData.voteCount
+              : 0;
+
+          return {
+            error: "ALREADY_VOTED",
+            upvotes: currentUpvotes,
+          };
+        }
+
+        const questionData = question.data();
+        // Read legacy voteCount once if present, but always write the
+        // frontend's canonical upvotes field.
+        const currentUpvotes = Number.isInteger(questionData.upvotes)
+          ? questionData.upvotes
+          : Number.isInteger(questionData.voteCount)
+            ? questionData.voteCount
+            : 0;
+
+        const nextUpvotes = currentUpvotes + 1;
+
+        transaction.create(voteRef, {
+          userId: uid,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+
+        transaction.update(questionRef, {
+          upvotes: nextUpvotes,
+        });
+
+        return { upvotes: nextUpvotes };
+      });
+
+      if (result.error) {
+        const errors = {
+          QUESTION_NOT_FOUND: [404, "Question not found in this lecture."],
+          NOT_A_PARTICIPANT: [403, "Join the lecture before upvoting."],
+          ALREADY_VOTED: [409, "You have already upvoted this question."],
         };
+
+        const [statusCode, message] = errors[result.error];
+
+        return res.status(statusCode).json({
+          success: false,
+          message,
+          ...(result.upvotes !== undefined && { upvotes: result.upvotes }),
+        });
       }
 
-      const currentCount = currentQuestion.data().voteCount;
-
-      const voteCount =
-        Number.isInteger(currentCount) && currentCount >= 0
-          ? currentCount
-          : 0;
-
-      // Record the student's vote.
-      transaction.create(voteRef, {
-        userId: uid,
-        createdAt: FieldValue.serverTimestamp(),
+      return res.status(200).json({
+        success: true,
+        message: "Question upvoted successfully.",
+        data: {
+          lectureId,
+          questionId,
+          upvotes: result.upvotes,
+        },
       });
+    } catch (error) {
+      console.error("Question upvote error:", error);
 
-      // Increment the question's vote count.
-      transaction.update(questionRef, {
-        voteCount: voteCount + 1,
-      });
-
-      return {
-        voteCount: voteCount + 1,
-      };
-    });
-
-    // Handle transaction validation errors.
-    if (result.error) {
-      const errors = {
-        QUESTION_NOT_FOUND: [
-          404,
-          "Question not found.",
-        ],
-        NOT_A_PARTICIPANT: [
-          403,
-          "Join the lecture before upvoting.",
-        ],
-        ALREADY_VOTED: [
-          409,
-          "You have already upvoted this question.",
-        ],
-      };
-
-      const [statusCode, message] = errors[result.error];
-
-      return res.status(statusCode).json({
+      return res.status(500).json({
         success: false,
-        message,
-        ...(result.voteCount !== undefined && {
-          voteCount: result.voteCount,
-        }),
+        message: "Failed to upvote question.",
       });
     }
-
-    return res.status(200).json({
-      success: true,
-      message: "Question upvoted successfully.",
-      data: {
-        questionId,
-        voteCount: result.voteCount,
-      },
-    });
-  } catch (error) {
-    console.error("Question upvote error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to upvote question.",
-    });
   }
-});
+);
 
 module.exports = router;
