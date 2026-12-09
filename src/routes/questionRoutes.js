@@ -4,6 +4,7 @@ const { FieldValue } = require("firebase-admin/firestore");
 
 const router = express.Router();
 const verifyToken = require("../middleware/authMiddleware");
+const allowRoles = require("../middleware/roleMiddleware");
 const { db } = require("../firebaseAdmin");
 
 // Convert Firestore question documents into JSON-friendly objects.
@@ -371,5 +372,107 @@ router.post("/:questionId/upvote", verifyToken, async (req, res) => {
     });
   }
 });
+
+// PATCH /api/questions/lectures/:lectureId/questions/:questionId/status
+// The lecturer who owns the lecture can mark a question answered and/or pinned.
+router.patch(
+  "/lectures/:lectureId/questions/:questionId/status",
+  verifyToken,
+  allowRoles("lecturer"),
+  async (req, res) => {
+    try {
+      const { lectureId, questionId } = req.params;
+      const { answered, isPinned } = req.body || {};
+
+      const providedFields = Object.keys(req.body || {});
+      const allowedFields = ["answered", "isPinned"];
+
+      if (
+        providedFields.length === 0 ||
+        providedFields.some((field) => !allowedFields.includes(field)) ||
+        (answered === undefined && isPinned === undefined) ||
+        (answered !== undefined && typeof answered !== "boolean") ||
+        (isPinned !== undefined && typeof isPinned !== "boolean")
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Provide answered and/or isPinned as boolean values only.",
+        });
+      }
+
+      const lectureRef = db.collection("lectures").doc(lectureId);
+      const questionRef = lectureRef.collection("questions").doc(questionId);
+
+      const result = await db.runTransaction(async (transaction) => {
+        const [lectureSnapshot, questionSnapshot] = await Promise.all([
+          transaction.get(lectureRef),
+          transaction.get(questionRef),
+        ]);
+
+        if (!lectureSnapshot.exists || !questionSnapshot.exists) {
+          return { error: "QUESTION_NOT_FOUND" };
+        }
+
+        if (lectureSnapshot.data().lecturerId !== req.user.uid) {
+          return { error: "NOT_LECTURE_OWNER" };
+        }
+
+        const updates = {
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+
+        if (answered !== undefined) updates.answered = answered;
+        if (isPinned !== undefined) updates.isPinned = isPinned;
+
+        transaction.update(questionRef, updates);
+
+        return {
+          answered:
+            answered !== undefined
+              ? answered
+              : questionSnapshot.data().answered === true,
+          isPinned:
+            isPinned !== undefined
+              ? isPinned
+              : questionSnapshot.data().isPinned === true,
+        };
+      });
+
+      if (result.error === "QUESTION_NOT_FOUND") {
+        return res.status(404).json({
+          success: false,
+          message: "Question not found in this lecture.",
+        });
+      }
+
+      if (result.error === "NOT_LECTURE_OWNER") {
+        return res.status(403).json({
+          success: false,
+          message: "Only the lecturer who owns this lecture can moderate its questions.",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Question status updated successfully.",
+        data: {
+          lectureId,
+          questionId,
+          answered: result.answered,
+          isPinned: result.isPinned,
+        },
+      });
+    } catch (error) {
+      console.error("Question moderation error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update question status.",
+      });
+    }
+  }
+);
+
 
 module.exports = router;
