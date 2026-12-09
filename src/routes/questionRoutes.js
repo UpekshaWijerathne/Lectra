@@ -1,4 +1,3 @@
-
 const express = require("express");
 const { FieldValue } = require("firebase-admin/firestore");
 
@@ -301,8 +300,7 @@ router.post(
         }
 
         const questionData = question.data();
-        // Read legacy voteCount once if present, but always write the
-        // frontend's canonical upvotes field.
+
         const currentUpvotes = Number.isInteger(questionData.upvotes)
           ? questionData.upvotes
           : Number.isInteger(questionData.voteCount)
@@ -325,9 +323,18 @@ router.post(
 
       if (result.error) {
         const errors = {
-          QUESTION_NOT_FOUND: [404, "Question not found in this lecture."],
-          NOT_A_PARTICIPANT: [403, "Join the lecture before upvoting."],
-          ALREADY_VOTED: [409, "You have already upvoted this question."],
+          QUESTION_NOT_FOUND: [
+            404,
+            "Question not found in this lecture.",
+          ],
+          NOT_A_PARTICIPANT: [
+            403,
+            "Join the lecture before upvoting.",
+          ],
+          ALREADY_VOTED: [
+            409,
+            "You have already upvoted this question.",
+          ],
         };
 
         const [statusCode, message] = errors[result.error];
@@ -335,7 +342,9 @@ router.post(
         return res.status(statusCode).json({
           success: false,
           message,
-          ...(result.upvotes !== undefined && { upvotes: result.upvotes }),
+          ...(result.upvotes !== undefined && {
+            upvotes: result.upvotes,
+          }),
         });
       }
 
@@ -354,6 +363,143 @@ router.post(
       return res.status(500).json({
         success: false,
         message: "Failed to upvote question.",
+      });
+    }
+  }
+);
+
+// PATCH /api/questions/lectures/:lectureId/questions/:questionId/moderation
+// Only the lecturer who owns the lecture can moderate questions.
+router.patch(
+  "/lectures/:lectureId/questions/:questionId/moderation",
+  verifyToken,
+  async (req, res) => {
+    try {
+      const { lectureId, questionId } = req.params;
+      const uid = req.user.uid;
+      const body = req.body || {};
+
+      const allowedFields = ["answered", "pinned"];
+      const providedFields = Object.keys(body);
+
+      // Validate the request body.
+      if (
+        providedFields.length === 0 ||
+        providedFields.some(
+          (field) =>
+            !allowedFields.includes(field) ||
+            typeof body[field] !== "boolean"
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Provide at least one valid boolean field: answered or pinned.",
+        });
+      }
+
+      const userRef = db.collection("users").doc(uid);
+      const lectureRef = db.collection("lectures").doc(lectureId);
+      const questionRef = lectureRef
+        .collection("questions")
+        .doc(questionId);
+
+      // Verify lecturer ownership and update the question atomically.
+      const result = await db.runTransaction(async (transaction) => {
+        const [userSnapshot, lectureSnapshot, questionSnapshot] =
+          await Promise.all([
+            transaction.get(userRef),
+            transaction.get(lectureRef),
+            transaction.get(questionRef),
+          ]);
+
+        if (!userSnapshot.exists) {
+          return { error: "USER_NOT_FOUND" };
+        }
+
+        if (!lectureSnapshot.exists) {
+          return { error: "LECTURE_NOT_FOUND" };
+        }
+
+        if (!questionSnapshot.exists) {
+          return { error: "QUESTION_NOT_FOUND" };
+        }
+
+        const user = userSnapshot.data();
+        const lecture = lectureSnapshot.data();
+
+        // Only the owning lecturer is allowed to moderate.
+        if (
+          user.role !== "lecturer" ||
+          lecture.lecturerId !== uid
+        ) {
+          return { error: "FORBIDDEN" };
+        }
+
+        const updates = {
+          updatedAt: FieldValue.serverTimestamp(),
+        };
+
+        if (typeof body.answered === "boolean") {
+          updates.answered = body.answered;
+        }
+
+        if (typeof body.pinned === "boolean") {
+          updates.pinned = body.pinned;
+        }
+
+        transaction.update(questionRef, updates);
+
+        const currentQuestion = questionSnapshot.data();
+
+        return {
+          answered:
+            typeof body.answered === "boolean"
+              ? body.answered
+              : currentQuestion.answered ?? false,
+
+          pinned:
+            typeof body.pinned === "boolean"
+              ? body.pinned
+              : currentQuestion.pinned ?? false,
+        };
+      });
+
+      if (result.error) {
+        const errors = {
+          USER_NOT_FOUND: [403, "User profile not found."],
+          LECTURE_NOT_FOUND: [404, "Lecture not found."],
+          QUESTION_NOT_FOUND: [404, "Question not found."],
+          FORBIDDEN: [
+            403,
+            "Only the lecturer who owns this lecture can moderate questions.",
+          ],
+        };
+
+        const [statusCode, message] = errors[result.error];
+
+        return res.status(statusCode).json({
+          success: false,
+          message,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Question updated successfully.",
+        data: {
+          lectureId,
+          questionId,
+          answered: result.answered,
+          pinned: result.pinned,
+        },
+      });
+    } catch (error) {
+      console.error("Question moderation error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update question.",
       });
     }
   }
