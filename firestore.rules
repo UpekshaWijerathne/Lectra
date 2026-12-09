@@ -158,6 +158,57 @@ service cloud.firestore {
         // after session-code validation.
         allow create, update, delete: if false;
       }
+
+      // QUESTIONS SUBCOLLECTION
+      // Matches the document shape written by frontend/src/pages/LectureRoom.jsx.
+      match /questions/{questionId} {
+        allow get, list: if signedIn()
+          && (
+            ownsLecture(lectureId)
+            || isParticipant(lectureId)
+            || isAdmin()
+          );
+
+        allow create: if signedIn()
+          && isParticipant(lectureId)
+          && request.resource.data.keys().hasAll([
+            'text',
+            'isAnonymous',
+            'authorName',
+            'authorUid',
+            'authorRole',
+            'upvotes',
+            'answered',
+            'createdAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'text',
+            'isAnonymous',
+            'authorName',
+            'authorUid',
+            'authorRole',
+            'upvotes',
+            'answered',
+            'createdAt'
+          ])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 2000
+          && request.resource.data.isAnonymous is bool
+          && request.resource.data.authorName is string
+          && request.resource.data.authorUid == request.auth.uid
+          && request.resource.data.authorRole == 'student'
+          && request.resource.data.upvotes == 0
+          && request.resource.data.answered == false
+          && request.resource.data.createdAt == request.time;
+
+        // Votes and moderation are performed by the trusted backend.
+        allow update, delete: if false;
+
+        match /votes/{uid} {
+          allow read, write: if false;
+        }
+      }
     }
 
 
